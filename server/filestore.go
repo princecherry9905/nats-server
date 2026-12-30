@@ -604,12 +604,12 @@ func newFileStoreWithCreatedAndMode(fcfg FileStoreConfig, cfg StreamConfig, crea
 		fs.tombs = nil
 	}
 
-	// Limits checks and enforcement.
-	if err = fs.enforceMsgLimit(); err != nil {
-		return nil, err
-	}
-	if err = fs.enforceBytesLimit(); err != nil {
-		return nil, err
+	// Enforce per-subject and age limits before stream-wide count/byte limits,
+	// matching ingest order so superseded or expired messages do not evict valid ones.
+	if fs.cfg.MaxMsgsPer > 0 {
+		if err = fs.enforceMsgPerSubjectLimit(false); err != nil {
+			return nil, err
+		}
 	}
 
 	// Do age checks too, make sure to call in place.
@@ -620,11 +620,12 @@ func newFileStoreWithCreatedAndMode(fcfg FileStoreConfig, cfg StreamConfig, crea
 		fs.startAgeChk()
 	}
 
-	// If we have max msgs per subject make sure the is also enforced.
-	if fs.cfg.MaxMsgsPer > 0 {
-		if err = fs.enforceMsgPerSubjectLimit(false); err != nil {
-			return nil, err
-		}
+	// Limits checks and enforcement.
+	if err = fs.enforceMsgLimit(); err != nil {
+		return nil, err
+	}
+	if err = fs.enforceBytesLimit(); err != nil {
+		return nil, err
 	}
 
 	// Grab first sequence for check below while we have lock.

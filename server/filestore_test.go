@@ -20300,3 +20300,64 @@ func TestFileStoreLoadLastSeqKVCreateRejectsUnreadableBlock(t *testing.T) {
 	require_True(t, err != nil)
 	require_True(t, s.JetStreamEnabled())
 }
+
+// https://github.com/nats-io/nats-server/issues/9139
+func TestFileStoreRecoverEnforcesPerSubjectBeforeStreamLimits(t *testing.T) {
+	subjects := []string{"s.a", "s.b", "s.c", "s.d", "s.e", "s.e", "s.e", "s.e"}
+
+	for _, tc := range []struct {
+		name     string
+		maxMsgs  int64
+		maxBytes int64
+	}{
+		{name: "MaxMsgs", maxMsgs: 5, maxBytes: -1},
+		{name: "MaxBytes", maxMsgs: -1, maxBytes: 5 * 34},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fcfg := FileStoreConfig{StoreDir: t.TempDir()}
+			cfg := StreamConfig{
+				Name:       "DEMO",
+				Subjects:   []string{"s.*"},
+				Storage:    FileStorage,
+				MaxMsgs:    tc.maxMsgs,
+				MaxBytes:   tc.maxBytes,
+				MaxMsgsPer: 1,
+			}
+			fs, err := newFileStore(fcfg, cfg)
+			require_NoError(t, err)
+
+			ts := time.Now().UnixNano()
+			for _, subj := range subjects {
+				_, _, err := fs.StoreMsg(subj, nil, []byte("x"), ts)
+				require_NoError(t, err)
+			}
+
+			// Flush message block and close without writing index.db, simulating SIGKILL.
+			fs.mu.Lock()
+			for _, mb := range fs.blks {
+				mb.mu.Lock()
+				_, _ = mb.flushPendingMsgsLocked()
+				_ = mb.closeFDsLocked()
+				mb.mu.Unlock()
+			}
+			_ = os.Remove(filepath.Join(fcfg.StoreDir, streamStreamStateFile))
+			fs.mu.Unlock()
+
+			fs2, err := newFileStore(fcfg, cfg)
+			require_NoError(t, err)
+			defer fs2.Stop()
+
+			var state StreamState
+			fs2.FastState(&state)
+			require_Equal(t, uint64(5), state.Msgs)
+
+			var seqs []uint64
+			for seq := state.FirstSeq; seq <= state.LastSeq; seq++ {
+				if _, err := fs2.LoadMsg(seq, nil); err == nil {
+					seqs = append(seqs, seq)
+				}
+			}
+			require_True(t, slices.Equal([]uint64{1, 2, 3, 4, 8}, seqs))
+		})
+	}
+}
